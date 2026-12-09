@@ -55,12 +55,13 @@ struct MenuBarDropdownGridView: View {
             error: p.error,
             isLoading: p.isLoading
         )
+        .id(p.id)
         .frame(width: 260)
         .gridCellAnchor(.top)
     }
 }
 
-/// Rich SwiftUI view embedded in the NSMenu dropdown for each provider.
+/// Rich SwiftUI provider card in the menu bar popover.
 struct MenuBarDropdownView: View {
     let providerId: String
     let providerName: String
@@ -71,6 +72,11 @@ struct MenuBarDropdownView: View {
     let isLoading: Bool
 
     @State private var isExpanded = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var disclosureAnimation: Animation? {
+        reduceMotion ? nil : .easeInOut(duration: 0.24)
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -152,12 +158,20 @@ struct MenuBarDropdownView: View {
             }
 
             if let snapshot, hasHiddenQuotas(snapshot) {
-                Button(action: { isExpanded.toggle() }) {
-                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                Button(action: {
+                    withAnimation(disclosureAnimation) { isExpanded.toggle() }
+                }) {
+                    Image(systemName: "chevron.down")
+                        .rotationEffect(.degrees(isExpanded ? 180 : 0))
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
+                        .frame(width: 28, height: 28)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help(isExpanded ? "Hide additional usage windows" : "Show all usage windows")
+                .accessibilityLabel(isExpanded ? "Hide usage windows" : "Show all usage windows")
+                .accessibilityValue(isExpanded ? "Expanded" : "Collapsed")
             }
         }
         .padding(.horizontal, 16)
@@ -244,33 +258,45 @@ struct MenuBarDropdownView: View {
     }
 
     private func usageSection(_ snapshot: UsageSnapshot) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            if isExpanded {
-                // Show all quotas
+        let status = tokenStatus(for: snapshot)
+        return VStack(alignment: .leading, spacing: 0) {
+            switch status {
+            case .blocked(let latestReset, let blockingQuota):
+                blockedSection(reset: latestReset, quota: blockingQuota)
+                if isExpanded {
+                    quotaList(snapshot.quotas)
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                }
+            case .available(let shown):
+                // Keep the summary in place; only reveal the additional windows.
                 VStack(alignment: .leading, spacing: 12) {
-                    ForEach(Array(snapshot.quotas.enumerated()), id: \.offset) { _, quota in
+                    ForEach(Array(shown.enumerated()), id: \.offset) { _, quota in
                         quotaCard(quota)
+                    }
+                    if isExpanded {
+                        let hidden = snapshot.quotas.filter { quota in
+                            !shown.contains { $0.label == quota.label }
+                        }
+                        ForEach(Array(hidden.enumerated()), id: \.offset) { _, quota in
+                            quotaCard(quota)
+                                .transition(.opacity.combined(with: .move(edge: .top)))
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
-            } else {
-                let status = tokenStatus(for: snapshot)
-                switch status {
-                case .blocked(let latestReset, let blockingQuota):
-                    blockedSection(reset: latestReset, quota: blockingQuota)
-                case .available(let quotas):
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(Array(quotas.enumerated()), id: \.offset) { _, quota in
-                            quotaCard(quota)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 10)
-                }
             }
-
         }
+    }
+
+    private func quotaList(_ quotas: [UsageQuota]) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ForEach(Array(quotas.enumerated()), id: \.offset) { _, quota in
+                quotaCard(quota)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     private func blockedSection(reset: Date?, quota: UsageQuota) -> some View {

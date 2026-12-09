@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import SwiftUI
 
 /// Notification posted by status items to open the settings window.
@@ -8,14 +9,18 @@ public extension Notification.Name {
     static let testConfettiAllBubbles = Notification.Name("com.tokenbar.testConfettiAllBubbles")
 }
 
-public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+public class AppDelegate: NSObject, NSApplicationDelegate {
     let providerManager = ProviderManager()
     private var statusItem: NSStatusItem?
+    private let popover = NSPopover()
+    private var appearanceObservation: NSKeyValueObservation?
     private var settingsWindow: NSWindow?
     private var oauthAuthenticator: ClaudeOAuthAuthenticator?
     private let confettiController = ConfettiWindowController()
 
     public func applicationDidFinishLaunching(_ notification: Notification) {
+        // Ignore SIGPIPE so child process pipe closures never crash the GUI app.
+        signal(SIGPIPE, SIG_IGN)
         NSApp.setActivationPolicy(.accessory)
         TBLog.log("App launched. Log file: \(TBLog.logPath)", category: "app")
 
@@ -75,19 +80,51 @@ public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 isDark: button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             )
             button.toolTip = "TokenBar"
+            button.target = self
+            button.action = #selector(togglePopover)
+            button.sendAction(on: [.leftMouseUp])
         }
 
-        let menu = NSMenu()
-        menu.delegate = self
-        item.menu = menu
         statusItem = item
+
+        let content = TokenBarPopoverView(
+            manager: providerManager,
+            refresh: { [weak self] in self?.refreshAll() },
+            openSettings: { [weak self] in
+                self?.popover.performClose(nil)
+                self?.showSettings()
+            },
+            quit: { NSApp.terminate(nil) }
+        )
+        let controller = NSHostingController(rootView: content)
+        controller.sizingOptions = [.preferredContentSize]
+        popover.contentViewController = controller
+        popover.behavior = .transient
+        popover.animates = true
+        popover.appearance = providerManager.appearanceMode.nsAppearance
+
+        appearanceObservation = item.button?.observe(\.effectiveAppearance, options: [.new]) {
+            [weak self] _, _ in self?.updateMenuBarIcon()
+        }
+    }
+
+    @objc private func togglePopover() {
+        guard let button = statusItem?.button else { return }
+        if popover.isShown {
+            popover.performClose(nil)
+        } else {
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            popover.contentViewController?.view.window?.makeKey()
+        }
     }
 
     private func updateMenuBarIcon() {
         guard let button = statusItem?.button else { return }
         let isDark = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
 
-        let enabledConfigs = providerManager.sortedEnabledConfigs
+        let enabledConfigs = providerManager.menuBarConfigs
+        button.toolTip = enabledConfigs.map(\.label).joined(separator: ", ")
+        button.setAccessibilityLabel("TokenBar: " + (button.toolTip ?? "Usage"))
 
         // Build items for each enabled provider — show short/long term windows
         var items: [(iconSymbol: String, name: String, text: String, textColor: NSColor, appIcon: NSImage?)] = []
@@ -199,55 +236,6 @@ public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return nsColor(for: worst)
     }
 
-    // MARK: - NSMenuDelegate
-
-    public func menuNeedsUpdate(_ menu: NSMenu) {
-        menu.removeAllItems()
-
-        let enabledConfigs = providerManager.sortedEnabledConfigs
-
-        if enabledConfigs.isEmpty {
-            let noProviders = NSMenuItem(title: "No providers enabled", action: nil, keyEquivalent: "")
-            noProviders.isEnabled = false
-            menu.addItem(noProviders)
-        } else {
-            let providerData = enabledConfigs.map { config -> (id: String, name: String, icon: String, appIcon: NSImage?, snapshot: UsageSnapshot?, error: String?, isLoading: Bool) in
-                let typeInfo = ProviderCatalog.type(for: config.typeId)
-                return (
-                    id: config.id,
-                    name: config.label,
-                    icon: typeInfo?.iconSymbol ?? "questionmark.circle",
-                    appIcon: ProviderCatalog.appIcon(for: config.typeId),
-                    snapshot: providerManager.snapshots[config.id],
-                    error: providerManager.errors[config.id],
-                    isLoading: providerManager.loadingProviders.contains(config.id)
-                )
-            }
-
-            let gridView = MenuBarDropdownGridView(providers: providerData)
-            let hosting = SelfSizingHostingView(rootView: gridView)
-            let menuItem = NSMenuItem()
-            menuItem.view = hosting
-            menu.addItem(menuItem)
-        }
-
-        menu.addItem(.separator())
-
-        let refresh = NSMenuItem(title: "Refresh All", action: #selector(refreshAll), keyEquivalent: "r")
-        refresh.target = self
-        refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
-        menu.addItem(refresh)
-
-        let settings = NSMenuItem(title: "Settings...", action: #selector(handleOpenSettings(_:)), keyEquivalent: ",")
-        settings.target = self
-        settings.image = NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)
-        menu.addItem(settings)
-
-        let quit = NSMenuItem(title: "Quit TokenBar", action: #selector(quitApp), keyEquivalent: "q")
-        quit.target = self
-        menu.addItem(quit)
-    }
-
     // MARK: - Settings Window
 
     @objc private func handleOpenSettings(_ notification: Any) {
@@ -276,6 +264,7 @@ public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func handleAppearanceChanged() {
         settingsWindow?.appearance = providerManager.appearanceMode.nsAppearance
+        popover.appearance = providerManager.appearanceMode.nsAppearance
         updateMenuBarIcon()
     }
 
@@ -290,7 +279,7 @@ public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard providerId == "claude-code" else { return }
 
         // Close the menu before opening browser
-        statusItem?.menu?.cancelTracking()
+        popover.performClose(nil)
 
         let authenticator = ClaudeOAuthAuthenticator()
         oauthAuthenticator = authenticator
@@ -346,7 +335,7 @@ public class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let buttonFrame = button.convert(button.bounds, to: nil)
         let screenOrigin = window.convertToScreen(buttonFrame)
 
-        let enabledConfigs = providerManager.sortedEnabledConfigs
+        let enabledConfigs = providerManager.menuBarConfigs
         guard let targetIndex = enabledConfigs.firstIndex(where: { $0.id == providerId }) else {
             return statusItemScreenCenter
         }

@@ -2,7 +2,7 @@ import Foundation
 
 /// Tracks OpenAI Codex CLI usage via the app-server JSON-RPC interface.
 ///
-/// Spawns `codex -s read-only -a untrusted app-server` (optionally with `-p <profile>`)
+/// Spawns `codex -s read-only -a never app-server` (optionally with `-p <profile>`)
 /// and sends JSON-RPC calls to get real-time rate limit data. Falls back to parsing
 /// session JSONL files if the app-server is unavailable.
 ///
@@ -333,11 +333,45 @@ struct CodexProvider: UsageProvider {
         return accountId
     }
 
-    private static func executeAppServerSync(profile: String?, orgId: String? = nil, workspaceId: String? = nil, codexDir: String) throws -> [String: Any] {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+    private static func resolveCodexExecutable() -> String? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        let envPath = ProcessInfo.processInfo.environment["PATH"] ?? ""
+        let searchDirs = envPath.split(separator: ":").map(String.init) + [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "\(home)/.local/bin",
+            "\(home)/.npm-global/bin",
+            "\(home)/.bun/bin",
+            "\(home)/.cargo/bin",
+            "/Applications/Codex.app/Contents/Resources"
+        ]
+        for dir in searchDirs where !dir.isEmpty {
+            let candidate = "\(dir)/codex"
+            if fm.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
 
-        var args = ["codex", "-s", "read-only", "-a", "untrusted"]
+    private static func writeJSONLine(_ line: String, to handle: FileHandle, process: Process) throws {
+        guard process.isRunning else {
+            throw ProviderError.executionFailed("codex app-server exited unexpectedly (status \(process.terminationStatus))")
+        }
+        guard let data = (line + "\n").data(using: .utf8) else { return }
+        try handle.write(contentsOf: data)
+    }
+
+    private static func executeAppServerSync(profile: String?, orgId: String? = nil, workspaceId: String? = nil, codexDir: String) throws -> [String: Any] {
+        guard let codexPath = resolveCodexExecutable() else {
+            throw ProviderError.executionFailed("Codex CLI not found")
+        }
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: codexPath)
+
+        var args = ["-s", "read-only", "-a", "never"]
         if let profile = profile {
             args += ["-p", profile]
         }
@@ -351,6 +385,13 @@ struct CodexProvider: UsageProvider {
         process.standardError = Pipe()
 
         try process.run()
+        defer {
+            try? stdinPipe.fileHandleForWriting.close()
+            if process.isRunning {
+                process.terminate()
+                process.waitUntilExit()
+            }
+        }
 
         // Determine the login strategy:
         // - Default org (or no org specified): skip login; app-server auto-reads auth.json
@@ -386,8 +427,8 @@ struct CodexProvider: UsageProvider {
 
         let needsLogin = chatgptAccountId != nil && readAccessToken(codexDir: codexDir) != nil
         let capsJson = needsLogin ? ",\"capabilities\":{\"experimentalApi\":true}" : ""
-        let initMsg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"TokenBar\",\"version\":\"1.0.0\"},\"protocolVersion\":\"2\"\(capsJson)}}\n"
-        stdinPipe.fileHandleForWriting.write(initMsg.data(using: .utf8)!)
+        let initMsg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"clientInfo\":{\"name\":\"TokenBar\",\"version\":\"1.0.0\"},\"protocolVersion\":\"2\"\(capsJson)}}"
+        try writeJSONLine(initMsg, to: stdinPipe.fileHandleForWriting, process: process)
 
         Thread.sleep(forTimeInterval: 2)
 
@@ -404,22 +445,24 @@ struct CodexProvider: UsageProvider {
                 ]
             ] as [String: Any]),
                let loginStr = String(data: loginParams, encoding: .utf8) {
-                stdinPipe.fileHandleForWriting.write((loginStr + "\n").data(using: .utf8)!)
+                try writeJSONLine(loginStr, to: stdinPipe.fileHandleForWriting, process: process)
                 Thread.sleep(forTimeInterval: 3)
             }
             rateLimitsId = 20
         }
 
         // Send rateLimits read
-        let rlMsg = "{\"jsonrpc\":\"2.0\",\"id\":\(rateLimitsId),\"method\":\"account/rateLimits/read\",\"params\":{}}\n"
-        stdinPipe.fileHandleForWriting.write(rlMsg.data(using: .utf8)!)
+        let rlMsg = "{\"jsonrpc\":\"2.0\",\"id\":\(rateLimitsId),\"method\":\"account/rateLimits/read\",\"params\":{}}"
+        try writeJSONLine(rlMsg, to: stdinPipe.fileHandleForWriting, process: process)
 
         Thread.sleep(forTimeInterval: 3)
 
-        stdinPipe.fileHandleForWriting.closeFile()
+        try? stdinPipe.fileHandleForWriting.close()
 
         let data = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
-        process.terminate()
+        if process.isRunning {
+            process.terminate()
+        }
         process.waitUntilExit()
 
         guard let output = String(data: data, encoding: .utf8) else {
@@ -539,17 +582,17 @@ struct CodexProvider: UsageProvider {
         var bestRateLimits: [String: Any]?
 
         for dir in searchDirs {
-            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else { continue }
+            guard let enumerator = FileManager.default.enumerator(atPath: dir) else { continue }
 
-            let jsonlFiles = entries
-                .filter { $0.hasSuffix(".jsonl") }
-                .compactMap { filename -> (String, Date)? in
-                    let path = "\(dir)/\(filename)"
-                    guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
-                          let modDate = attrs[.modificationDate] as? Date else { return nil }
-                    return (path, modDate)
-                }
-                .sorted { $0.1 > $1.1 }
+            var jsonlFiles: [(String, Date)] = []
+            while let relativePath = enumerator.nextObject() as? String {
+                guard relativePath.hasSuffix(".jsonl") else { continue }
+                let path = "\(dir)/\(relativePath)"
+                guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+                      let modDate = attrs[.modificationDate] as? Date else { continue }
+                jsonlFiles.append((path, modDate))
+            }
+            jsonlFiles.sort { $0.1 > $1.1 }
 
             for (path, _) in jsonlFiles.prefix(5) {
                 if let rl = extractLastRateLimits(from: path) {

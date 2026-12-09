@@ -69,13 +69,13 @@ enum ProviderRegistry {
         OpenAIProviderDef.self,
         GitHubCopilotProviderDef.self,
         CodexProviderDef.self,
+        GeminiProviderDef.self,
         KiloCodeProviderDef.self,
         OpenCodeProviderDef.self,
 
         // Detection-only (presence check)
         ChatGPTProviderDef.self,
         WindsurfProviderDef.self,
-        GeminiProviderDef.self,
         AiderProviderDef.self,
         OllamaProviderDef.self,
         ContinueProviderDef.self,

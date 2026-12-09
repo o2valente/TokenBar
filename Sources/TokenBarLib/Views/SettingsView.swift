@@ -239,6 +239,14 @@ struct SettingsView: View {
                 }
 
                 Section("Menu Bar") {
+                    Toggle("Only show most recently active provider", isOn: Binding(
+                        get: { providerManager.showOnlyRecentProvider },
+                        set: {
+                            providerManager.showOnlyRecentProvider = $0
+                            providerManager.saveMenuBarSettings()
+                        }
+                    ))
+
                     Picker("Poll Interval", selection: Binding(
                         get: { providerManager.pollInterval },
                         set: { providerManager.setPollInterval($0) }

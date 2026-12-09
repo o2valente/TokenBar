@@ -13,11 +13,19 @@ class ProviderManager: ObservableObject {
     @Published var sortAscending: Bool
     @Published var showIconInMenuBar: Bool
     @Published var showNameInMenuBar: Bool
+    @Published var showOnlyRecentProvider: Bool
     @Published var appearanceMode: AppearanceMode
     @Published var devModeUnlocked: Bool
 
     private(set) var providers: [String: any UsageProvider] = [:]
     private var pollTimer: Timer?
+
+    private struct UsageActivity: Codable {
+        var percentages: [String: Double]
+        var capturedAt: Date
+        var changedAt: Date?
+    }
+    private var usageActivity: [String: UsageActivity] = [:]
 
     var onStatusItemUpdate: ((String, UsageSnapshot?) -> Void)?
     var onProviderVisibilityChange: ((String, Bool) -> Void)?
@@ -40,6 +48,8 @@ class ProviderManager: ObservableObject {
     static let sortAscendingKey = "sortAscending"
     static let showIconInMenuBarKey = "showIconInMenuBar"
     static let showNameInMenuBarKey = "showNameInMenuBar"
+    static let showOnlyRecentProviderKey = "showOnlyRecentProvider"
+    static let usageActivityKey = "usageActivity"
     static let appearanceModeKey = "appearanceMode"
     static let devModeUnlockedKey = "devModeUnlocked"
 
@@ -59,7 +69,12 @@ class ProviderManager: ObservableObject {
 
         // Menu bar verbosity settings
         showIconInMenuBar = defaults.object(forKey: Self.showIconInMenuBarKey) as? Bool ?? true
-        showNameInMenuBar = defaults.object(forKey: Self.showNameInMenuBarKey) as? Bool ?? true
+        showNameInMenuBar = defaults.object(forKey: Self.showNameInMenuBarKey) as? Bool ?? false
+        showOnlyRecentProvider = defaults.object(forKey: Self.showOnlyRecentProviderKey) as? Bool ?? true
+        if let data = defaults.data(forKey: Self.usageActivityKey),
+           let saved = try? JSONDecoder().decode([String: UsageActivity].self, from: data) {
+            usageActivity = saved
+        }
 
         // Appearance
         if let rawAppearance = defaults.string(forKey: Self.appearanceModeKey),
@@ -112,6 +127,7 @@ class ProviderManager: ObservableObject {
     func saveMenuBarSettings() {
         defaults.set(showIconInMenuBar, forKey: Self.showIconInMenuBarKey)
         defaults.set(showNameInMenuBar, forKey: Self.showNameInMenuBarKey)
+        defaults.set(showOnlyRecentProvider, forKey: Self.showOnlyRecentProviderKey)
         onStatusChange?()
     }
 
@@ -124,6 +140,54 @@ class ProviderManager: ObservableObject {
     }
 
     // MARK: - Sorting
+
+    /// Keep a stable selection until a quota percentage actually changes.
+    /// Fetch completion order, reset countdowns and metadata don't count as activity.
+    var menuBarConfigs: [ProviderInstanceConfig] {
+        let enabled = sortedEnabledConfigs
+        guard showOnlyRecentProvider else { return enabled }
+        let candidates = enabled.filter {
+            ProviderCatalog.type(for: $0.typeId)?.category == .trackable
+        }
+        let available = candidates.isEmpty ? enabled : candidates
+        guard var selected = available.first else { return [] }
+        for config in available.dropFirst() {
+            if (usageActivity[config.id]?.changedAt ?? .distantPast)
+                > (usageActivity[selected.id]?.changedAt ?? .distantPast) {
+                selected = config
+            }
+        }
+        return [selected]
+    }
+
+    /// Used by both polling paths; persisted baselines retain activity across launches.
+    func recordSnapshot(_ snapshot: UsageSnapshot) {
+        let id = snapshot.providerId
+        if let previous = usageActivity[id], snapshot.capturedAt < previous.capturedAt {
+            return // An older overlapping request must not overwrite newer usage.
+        }
+        var percentages: [String: Double] = [:]
+        for quota in snapshot.quotas where quota.percentUsed >= 0 && quota.percentUsed.isFinite {
+            percentages[quota.label] = quota.percentUsed
+        }
+        if !percentages.isEmpty {
+            let previous = usageActivity[id]
+            let changed = percentages.contains { label, percent in
+                guard let oldPercent = previous?.percentages[label] else { return false }
+                return abs(percent - oldPercent) > 0.0001
+            }
+            usageActivity[id] = UsageActivity(
+                percentages: percentages,
+                capturedAt: snapshot.capturedAt,
+                changedAt: changed ? snapshot.capturedAt : previous?.changedAt
+            )
+            if let data = try? JSONEncoder().encode(usageActivity) {
+                defaults.set(data, forKey: Self.usageActivityKey)
+            }
+        }
+        checkTokenRestoration(id, newSnapshot: snapshot)
+        snapshots[id] = snapshot
+    }
 
     func moveProviders(from source: IndexSet, to destination: Int) {
         instanceConfigs.move(fromOffsets: source, toOffset: destination)
@@ -383,10 +447,15 @@ class ProviderManager: ObservableObject {
         onProviderVisibilityChange?(instanceId, false)
         providers.removeValue(forKey: instanceId)
         snapshots.removeValue(forKey: instanceId)
+        usageActivity.removeValue(forKey: instanceId)
+        if let data = try? JSONEncoder().encode(usageActivity) {
+            defaults.set(data, forKey: Self.usageActivityKey)
+        }
         errors.removeValue(forKey: instanceId)
         loadingProviders.remove(instanceId)
         instanceConfigs.removeAll { $0.id == instanceId }
         saveConfigs()
+        onStatusChange?()
     }
 
     func updateInstance(_ config: ProviderInstanceConfig) {
@@ -527,9 +596,8 @@ class ProviderManager: ObservableObject {
                     do {
                         let snapshot = try await provider.fetchUsage()
                         await MainActor.run {
-                            self.checkTokenRestoration(configId, newSnapshot: snapshot)
+                            self.recordSnapshot(snapshot)
                             self.loadingProviders.remove(configId)
-                            self.snapshots[configId] = snapshot
                             self.errors.removeValue(forKey: configId)
                             self.onStatusItemUpdate?(configId, snapshot)
                             self.onStatusChange?()
@@ -560,9 +628,8 @@ class ProviderManager: ObservableObject {
             do {
                 let snapshot = try await provider.fetchUsage()
                 await MainActor.run {
-                    self.checkTokenRestoration(id, newSnapshot: snapshot)
+                    self.recordSnapshot(snapshot)
                     self.loadingProviders.remove(id)
-                    self.snapshots[id] = snapshot
                     self.errors.removeValue(forKey: id)
                     self.onStatusItemUpdate?(id, snapshot)
                     self.onStatusChange?()
